@@ -431,40 +431,164 @@ static esp_err_t verify_dwm3000_presence(void) {
     }
 }
 
-// 5. Enhanced initialization sequence
-static esp_err_t enhanced_dwm3000_init(void) {
-    ESP_LOGI(TAG, "=== ENHANCED DWM3000 INITIALIZATION ===");
+static esp_err_t verify_power_supplies(void) {
+    ESP_LOGI(TAG, "=== VERIFYING POWER SUPPLY SEQUENCE ===");
     
-    // Step 1: Verify device presence first
+    // The DWM3000 requires:
+    // 1. VDD2a/b > 2.2V (analog supplies)
+    // 2. VDD3 > 1.4V (digital core)
+    // 3. Then crystal starts within 1ms
+    
+    // Read the power management status
+    uint32_t pmsc_ctrl0;
+    esp_err_t ret = read_reg32(0x36, &pmsc_ctrl0);  // PMSC_CTRL0
+    ESP_LOGI(TAG, "PMSC_CTRL0: 0x%08lX", pmsc_ctrl0);
+    
+    // Check if we're stuck in INIT_RC state
+    uint32_t sys_state;
+    ret = read_reg32(REG_SYS_STATE, &sys_state);
+    uint8_t pmsc_state = sys_state & 0xFF;
+    
+    ESP_LOGI(TAG, "PMSC State: 0x%02X", pmsc_state);
+    
+    if (pmsc_state == 0x00) {
+        ESP_LOGE(TAG, "Device appears to be in reset - power supplies may not be ready");
+        ESP_LOGE(TAG, "Check:");
+        ESP_LOGE(TAG, "  1. VDD2a/b (pins 11,12) should be 2.7-3.6V");
+        ESP_LOGE(TAG, "  2. VDD3 internal should be >1.4V");
+        ESP_LOGE(TAG, "  3. All GND pins connected");
+        return ESP_FAIL;
+    }
+    
+    return ESP_OK;
+}
+
+static esp_err_t proper_power_on_sequence(void) {
+    ESP_LOGI(TAG, "=== PROPER POWER-ON SEQUENCE ===");
+    
+    // Step 1: Ensure device is fully powered down first
+    ESP_LOGI(TAG, "Step 1: Power cycle via reset...");
+    gpio_set_level(RESET_PIN, 0);  // Hold in reset
+    vTaskDelay(pdMS_TO_TICKS(10));
+    
+    // Step 2: Release reset and wait for power supplies
+    ESP_LOGI(TAG, "Step 2: Release reset, wait for supplies...");
+    gpio_set_level(RESET_PIN, 1);
+    
+    // According to datasheet:
+    // - FAST_RC comes on within 500µs
+    // - Crystal comes on within 1ms
+    // - Digital core held in reset until crystal stable
+    vTaskDelay(pdMS_TO_TICKS(5));  // Wait 5ms to be safe
+    
+    // Step 3: Check if we've exited INIT_RC state
+    uint32_t sys_state;
+    esp_err_t ret = read_reg32(REG_SYS_STATE, &sys_state);
+    uint8_t pmsc_state = sys_state & 0xFF;
+    
+    ESP_LOGI(TAG, "After power-on wait - PMSC State: 0x%02X", pmsc_state);
+    
+    // Step 4: If in IDLE_RC, transition to IDLE_PLL
+    if (pmsc_state == 0x01) {  // IDLE_RC state
+        ESP_LOGI(TAG, "Device in IDLE_RC, enabling CLKPLL...");
+        
+        // FIX: Read SYS_CFG, modify AINIT2IDLE bit, write back
+        uint32_t sys_cfg;
+        ret = read_reg32(REG_SYS_CFG, &sys_cfg);
+        if (ret == ESP_OK) {
+            sys_cfg |= 0x00008000;  // Set AINIT2IDLE bit (bit 15)
+            ret = write_reg32(REG_SYS_CFG, sys_cfg);
+            ESP_LOGI(TAG, "Set AINIT2IDLE in SYS_CFG: 0x%08lX", sys_cfg);
+        }
+        
+        // Wait for PLL lock
+        vTaskDelay(pdMS_TO_TICKS(5));
+        
+        // Check if we reached IDLE_PLL
+        ret = read_reg32(REG_SYS_STATE, &sys_state);
+        pmsc_state = sys_state & 0xFF;
+        ESP_LOGI(TAG, "After CLKPLL enable - PMSC State: 0x%02X", pmsc_state);
+        
+        if (pmsc_state == 0x02) {  // IDLE_PLL state
+            ESP_LOGI(TAG, "✅ Successfully reached IDLE_PLL state!");
+            return ESP_OK;
+        }
+    }
+    
+    // Step 5: Check if crystal is running
+    uint32_t time1, time2;
+    ret = read_reg32(REG_SYS_TIME, &time1);
+    vTaskDelay(pdMS_TO_TICKS(1));
+    ret = read_reg32(REG_SYS_TIME, &time2);
+    
+    if (time2 != time1) {
+        ESP_LOGI(TAG, "✅ Crystal is running! (0x%08lX -> 0x%08lX)", time1, time2);
+        return ESP_OK;
+    } else {
+        ESP_LOGE(TAG, "❌ Crystal still not running after proper sequence");
+        ESP_LOGE(TAG, "Possible causes:");
+        ESP_LOGE(TAG, "  1. Power supply sequencing issue");
+        ESP_LOGE(TAG, "  2. VDD2a/b not reaching 2.2V threshold");
+        ESP_LOGE(TAG, "  3. Hardware defect in crystal circuit");
+        return ESP_FAIL;
+    }
+}
+
+
+
+// 5. Enhanced initialization sequence
+
+static esp_err_t enhanced_dwm3000_init(void) {
+    ESP_LOGI(TAG, "=== ENHANCED DWM3000 INITIALIZATION (Power Sequence Aware) ===");
+    
+    // Step 0: Check power requirements FIRST
+    check_power_requirements();  // Display power requirements
+    
+    // Step 1: Do a proper hardware reset FIRST
+    proper_hardware_reset();  // This was defined but never called!
+    
+    // Step 2: Verify device presence after reset
     esp_err_t ret = verify_dwm3000_presence();
     if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "Device verification failed - check wiring!");
+        ESP_LOGE(TAG, "Device not detected!");
         return ret;
     }
     
-    // Step 2: Proper hardware reset
-    proper_hardware_reset();
-    
-    // Step 3: Force crystal startup
-    ret = force_crystal_startup();
+    // Step 3: Check power supply state
+    ret = verify_power_supplies();
     if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "Crystal startup failed");
-        return ret;
+        ESP_LOGW(TAG, "Power supply verification shows issues");
     }
     
-    // Step 4: Wait for PLL lock
-    ret = wait_for_pll_lock();
+    // Step 4: Try proper power-on sequence
+    ret = proper_power_on_sequence();
     if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "PLL lock failed");
-        return ret;
+        ESP_LOGE(TAG, "Power-on sequence failed");
+        
+        // Try the aggressive crystal startup as last resort
+        ESP_LOGI(TAG, "Attempting aggressive crystal startup...");
+        ret = force_crystal_startup();
+        if (ret != ESP_OK) {
+            ESP_LOGE(TAG, "All initialization methods failed");
+            return ret;
+        }
     }
     
-    // Step 5: Load LDE microcode (required for proper operation)
-    uint8_t lde_bytes[2] = {0x01, 0x03};  // Load LDE algorithm
+    // Step 5: Wait for PLL lock if not already locked
+    if (!diag.pll_locked) {
+        ret = wait_for_pll_lock();
+        if (ret != ESP_OK) {
+            ESP_LOGE(TAG, "PLL lock failed");
+            return ret;
+        }
+    }
+    
+    // Step 6: Load LDE microcode (required for proper operation)
+    uint8_t lde_bytes[2] = {0x01, 0x03};  // Load LDE algorithm  
     ret = write_register(REG_OTP_IF, lde_bytes, 2);
     vTaskDelay(pdMS_TO_TICKS(5));
     
-    // Step 6: Configure system
+    // Step 7: Configure system
     uint32_t sys_cfg = 0x00001200;  // Auto-reenabled RX, no PHR
     ret = write_reg32(REG_SYS_CFG, sys_cfg);
     if (ret != ESP_OK) {
@@ -476,6 +600,8 @@ static esp_err_t enhanced_dwm3000_init(void) {
     ESP_LOGI(TAG, "Enhanced initialization complete");
     return ESP_OK;
 }
+
+
 
 // ============================================================================
 // DEEP DIAGNOSTIC TESTS
