@@ -1,16 +1,43 @@
 /*
- * DWM3000 Deep Hardware Diagnostic
- * ===============================
+ * WIRING GUIDE FOR ESP-IDF IMPLEMENTATION:
+ * =======================================
  * 
- * Advanced diagnostics to pinpoint TX timeout root cause:
- * 1. Clock and crystal testing
- * 2. Power consumption analysis
- * 3. Register deep dive
- * 4. Alternative transmission methods
- * 5. Hardware state analysis
- * 6. Current measurement hints
+ * ESP32 D1 Mini + DWM3000 connections:
+ * - VCC (DWM3000) -> 3V3 (ESP32)
+ * - GND (DWM3000) -> GND (ESP32)  
+ * - CLK (DWM3000) -> GPIO 18 (ESP32)
+ * - MOSI (DWM3000) -> GPIO 23 (ESP32)
+ * - MISO (DWM3000) -> GPIO 19 (ESP32)
+ * - CS (DWM3000) -> GPIO 14 (ESP32)
+ * - RST (DWM3000) -> GPIO 17 (ESP32) OR Leave NC (recommended)
+ * - IRQ (DWM3000) -> Not used in this diagnostic
  * 
- * Version: DEEP-DIAGNOSTIC-2.0-CRYSTAL-FIX
+ * RESET PIN OPTIONS:
+ * =================
+ * 1. RECOMMENDED: Leave DWM3000 reset pin unconnected (NC)
+ *    - Rely on power-on reset when 3.3V is applied
+ *    - Most reliable method, avoids GPIO drive issues
+ * 
+ * 2. ALTERNATIVE: Connect to GPIO 17 (as configured)
+ *    - Code includes proper ESP-IDF GPIO drive strength setup
+ *    - Uses GPIO_DRIVE_CAP_3 for maximum drive capability
+ *    - Proper push-pull configuration
+ * 
+ * ESP-IDF BUILD INSTRUCTIONS:
+ * ===========================
+ * 1. Ensure ESP-IDF is installed and sourced
+ * 2. Place this code in main/main.c
+ * 3. Run: idf.py build
+ * 4. Run: idf.py -p /dev/ttyUSB0 flash monitor
+ * 
+ * TROUBLESHOOTING:
+ * ===============
+ * If you see TX timeout errors:
+ * 1. First try disconnecting the reset pin (leave NC)
+ * 2. Verify stable 3.3V power supply (±100mV)
+ * 3. Check antenna connection
+ * 4. Add 100nF + 10µF capacitors near DWM3000 power pins
+ * 5. Verify SPI connections with multimeter
  */
 
 #include <stdio.h>
@@ -26,22 +53,25 @@
 #include "driver/spi_master.h"
 #include "driver/gpio.h"
 #include "nvs_flash.h"
+#include "esp_heap_caps.h"
 
 // ============================================================================
 // CONFIGURATION
 // ============================================================================
 
-#define DIAG_VERSION                "DEEP-DIAGNOSTIC-2.0-CRYSTAL-FIX"
+#define DIAG_VERSION                "ESP-IDF-CRYSTAL-FIX-3.0"
 
-// Pin definitions
+// Pin definitions for ESP32 D1 Mini
 #define SPI_CLK_PIN                 18
 #define SPI_MOSI_PIN                23
 #define SPI_MISO_PIN                19
 #define SPI_HOST                    SPI2_HOST
 #define SPI_DMA_CHAN                SPI_DMA_CH_AUTO
-#define RESET_PIN                   17
-#define CS_PIN                      14
-#define STATUS_LED                  2
+// #define RESET_PIN                   GPIO_NUM_17
+#define RESET_USED                  0     // set to 1 if you wire RESET later
+#define RESET_PIN                   GPIO_NUM_0  // dummy, not actually used
+#define CS_PIN                      GPIO_NUM_14
+#define STATUS_LED                  GPIO_NUM_2
 
 // DWM3000 Registers (extended set)
 #define REG_DEV_ID                  0x00
@@ -83,6 +113,7 @@
 #define REG_CIA_CONF                0x2E
 #define REG_DGC_CFG                 0x2F
 #define REG_EC_CTRL                 0x31
+#define REG_PMSC_CTRL0              0x36
 
 // Commands and status bits
 #define CMD_TXSTRT                  0x00000002
@@ -194,7 +225,11 @@ static esp_err_t read_register(uint8_t reg_addr, uint8_t *data, size_t len) {
 static esp_err_t write_register(uint8_t reg_addr, const uint8_t *data, size_t len) {
     diag.spi_transactions++;
     
-    uint8_t tx_buf[len + 1];
+    uint8_t *tx_buf = heap_caps_malloc(len + 1, MALLOC_CAP_DMA);
+    if (!tx_buf) {
+        return ESP_ERR_NO_MEM;
+    }
+    
     tx_buf[0] = reg_addr | 0x80;
     memcpy(&tx_buf[1], data, len);
     
@@ -208,6 +243,8 @@ static esp_err_t write_register(uint8_t reg_addr, const uint8_t *data, size_t le
     if (ret != ESP_OK) {
         diag.spi_errors++;
     }
+    
+    free(tx_buf);
     return ret;
 }
 
@@ -231,52 +268,44 @@ static esp_err_t write_reg32(uint8_t reg_addr, uint32_t value) {
 }
 
 // ============================================================================
-// CRYSTAL AND HARDWARE INITIALIZATION FIXES
+// CRYSTAL AND HARDWARE INITIALIZATION FIXES WITH PROPER RESET
 // ============================================================================
 
-// 1. Proper hardware reset sequence
+// 1. Proper hardware reset sequence with ESP-IDF GPIO control
 static void proper_hardware_reset(void) {
+#if RESET_USED
     ESP_LOGI(TAG, "=== PROPER HARDWARE RESET SEQUENCE ===");
-    
-    // Configure as push-pull output for proper reset control
     gpio_config_t reset_config = {
         .pin_bit_mask = (1ULL << RESET_PIN),
-        .mode = GPIO_MODE_OUTPUT,  // Push-pull, not open-drain
+        .mode = GPIO_MODE_OUTPUT,
         .pull_up_en = GPIO_PULLUP_DISABLE,
         .pull_down_en = GPIO_PULLDOWN_DISABLE,
         .intr_type = GPIO_INTR_DISABLE
     };
     gpio_config(&reset_config);
-    
-    // Ensure pin is high first
+    gpio_set_drive_capability(RESET_PIN, GPIO_DRIVE_CAP_3);
     gpio_set_level(RESET_PIN, 1);
     vTaskDelay(pdMS_TO_TICKS(10));
-    
-    // Pull low for reset (minimum 10ns, we'll use 2ms to be safe)
     gpio_set_level(RESET_PIN, 0);
     vTaskDelay(pdMS_TO_TICKS(2));
-    
-    // Release high
     gpio_set_level(RESET_PIN, 1);
-    
-    // CRITICAL: Wait longer for crystal to stabilize
-    // DWM3000 needs up to 5ms for crystal startup
-    vTaskDelay(pdMS_TO_TICKS(10));
-    
-    ESP_LOGI(TAG, "Reset complete, waiting for crystal stabilization...");
+    vTaskDelay(pdMS_TO_TICKS(50));
+    ESP_LOGI(TAG, "Reset complete, crystal stabilization time provided");
+#else
+    ESP_LOGI(TAG, "Reset pin not connected, skipping hardware reset");
+#endif
 }
-// Find and REPLACE the existing force_crystal_startup() function with this:
 
-// 2. Force crystal startup sequence - AGGRESSIVE VERSION
+// 2. Enhanced crystal startup sequence with proper register access
 static esp_err_t force_crystal_startup(void) {
     ESP_LOGI(TAG, "=== AGGRESSIVE CRYSTAL STARTUP ATTEMPT ===");
     
     // Method 1: Direct PMSC control
     ESP_LOGI(TAG, "Method 1: Direct PMSC control...");
     
-    // Write to PMSC_CTRL0 (0x36:00) to force crystal on
+    // Write to PMSC_CTRL0 to force crystal on
     uint8_t pmsc_ctrl0[4] = {0x01, 0x00, 0x00, 0x00};  // Force system clock to XTI
-    write_register(0x36, pmsc_ctrl0, 4);
+    write_register(REG_PMSC_CTRL0, pmsc_ctrl0, 4);
     vTaskDelay(pdMS_TO_TICKS(10));
     
     // Method 2: AON configuration with multiple attempts
@@ -353,7 +382,7 @@ static esp_err_t force_crystal_startup(void) {
     
     // Read and display some diagnostic registers
     uint32_t pmsc_ctrl0_val, aon_val, fs_ctrl_val;
-    read_reg32(0x36, &pmsc_ctrl0_val);
+    read_reg32(REG_PMSC_CTRL0, &pmsc_ctrl0_val);
     read_reg32(REG_AON, &aon_val);
     read_reg32(REG_FS_CTRL, &fs_ctrl_val);
     
@@ -431,164 +460,42 @@ static esp_err_t verify_dwm3000_presence(void) {
     }
 }
 
-static esp_err_t verify_power_supplies(void) {
-    ESP_LOGI(TAG, "=== VERIFYING POWER SUPPLY SEQUENCE ===");
-    
-    // The DWM3000 requires:
-    // 1. VDD2a/b > 2.2V (analog supplies)
-    // 2. VDD3 > 1.4V (digital core)
-    // 3. Then crystal starts within 1ms
-    
-    // Read the power management status
-    uint32_t pmsc_ctrl0;
-    esp_err_t ret = read_reg32(0x36, &pmsc_ctrl0);  // PMSC_CTRL0
-    ESP_LOGI(TAG, "PMSC_CTRL0: 0x%08lX", pmsc_ctrl0);
-    
-    // Check if we're stuck in INIT_RC state
-    uint32_t sys_state;
-    ret = read_reg32(REG_SYS_STATE, &sys_state);
-    uint8_t pmsc_state = sys_state & 0xFF;
-    
-    ESP_LOGI(TAG, "PMSC State: 0x%02X", pmsc_state);
-    
-    if (pmsc_state == 0x00) {
-        ESP_LOGE(TAG, "Device appears to be in reset - power supplies may not be ready");
-        ESP_LOGE(TAG, "Check:");
-        ESP_LOGE(TAG, "  1. VDD2a/b (pins 11,12) should be 2.7-3.6V");
-        ESP_LOGE(TAG, "  2. VDD3 internal should be >1.4V");
-        ESP_LOGE(TAG, "  3. All GND pins connected");
-        return ESP_FAIL;
-    }
-    
-    return ESP_OK;
-}
-
-static esp_err_t proper_power_on_sequence(void) {
-    ESP_LOGI(TAG, "=== PROPER POWER-ON SEQUENCE ===");
-    
-    // Step 1: Ensure device is fully powered down first
-    ESP_LOGI(TAG, "Step 1: Power cycle via reset...");
-    gpio_set_level(RESET_PIN, 0);  // Hold in reset
-    vTaskDelay(pdMS_TO_TICKS(10));
-    
-    // Step 2: Release reset and wait for power supplies
-    ESP_LOGI(TAG, "Step 2: Release reset, wait for supplies...");
-    gpio_set_level(RESET_PIN, 1);
-    
-    // According to datasheet:
-    // - FAST_RC comes on within 500µs
-    // - Crystal comes on within 1ms
-    // - Digital core held in reset until crystal stable
-    vTaskDelay(pdMS_TO_TICKS(5));  // Wait 5ms to be safe
-    
-    // Step 3: Check if we've exited INIT_RC state
-    uint32_t sys_state;
-    esp_err_t ret = read_reg32(REG_SYS_STATE, &sys_state);
-    uint8_t pmsc_state = sys_state & 0xFF;
-    
-    ESP_LOGI(TAG, "After power-on wait - PMSC State: 0x%02X", pmsc_state);
-    
-    // Step 4: If in IDLE_RC, transition to IDLE_PLL
-    if (pmsc_state == 0x01) {  // IDLE_RC state
-        ESP_LOGI(TAG, "Device in IDLE_RC, enabling CLKPLL...");
-        
-        // FIX: Read SYS_CFG, modify AINIT2IDLE bit, write back
-        uint32_t sys_cfg;
-        ret = read_reg32(REG_SYS_CFG, &sys_cfg);
-        if (ret == ESP_OK) {
-            sys_cfg |= 0x00008000;  // Set AINIT2IDLE bit (bit 15)
-            ret = write_reg32(REG_SYS_CFG, sys_cfg);
-            ESP_LOGI(TAG, "Set AINIT2IDLE in SYS_CFG: 0x%08lX", sys_cfg);
-        }
-        
-        // Wait for PLL lock
-        vTaskDelay(pdMS_TO_TICKS(5));
-        
-        // Check if we reached IDLE_PLL
-        ret = read_reg32(REG_SYS_STATE, &sys_state);
-        pmsc_state = sys_state & 0xFF;
-        ESP_LOGI(TAG, "After CLKPLL enable - PMSC State: 0x%02X", pmsc_state);
-        
-        if (pmsc_state == 0x02) {  // IDLE_PLL state
-            ESP_LOGI(TAG, "✅ Successfully reached IDLE_PLL state!");
-            return ESP_OK;
-        }
-    }
-    
-    // Step 5: Check if crystal is running
-    uint32_t time1, time2;
-    ret = read_reg32(REG_SYS_TIME, &time1);
-    vTaskDelay(pdMS_TO_TICKS(1));
-    ret = read_reg32(REG_SYS_TIME, &time2);
-    
-    if (time2 != time1) {
-        ESP_LOGI(TAG, "✅ Crystal is running! (0x%08lX -> 0x%08lX)", time1, time2);
-        return ESP_OK;
-    } else {
-        ESP_LOGE(TAG, "❌ Crystal still not running after proper sequence");
-        ESP_LOGE(TAG, "Possible causes:");
-        ESP_LOGE(TAG, "  1. Power supply sequencing issue");
-        ESP_LOGE(TAG, "  2. VDD2a/b not reaching 2.2V threshold");
-        ESP_LOGE(TAG, "  3. Hardware defect in crystal circuit");
-        return ESP_FAIL;
-    }
-}
-
-
-
 // 5. Enhanced initialization sequence
-
 static esp_err_t enhanced_dwm3000_init(void) {
-    ESP_LOGI(TAG, "=== ENHANCED DWM3000 INITIALIZATION (Power Sequence Aware) ===");
+    ESP_LOGI(TAG, "=== ENHANCED DWM3000 INITIALIZATION ===");
     
-    // Step 0: Check power requirements FIRST
-    check_power_requirements();  // Display power requirements
-    
-    // Step 1: Do a proper hardware reset FIRST
-    proper_hardware_reset();  // This was defined but never called!
-    
-    // Step 2: Verify device presence after reset
+    // Step 1: Verify device presence first
     esp_err_t ret = verify_dwm3000_presence();
     if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "Device not detected!");
+        ESP_LOGE(TAG, "Device verification failed - check wiring!");
         return ret;
     }
     
-    // Step 3: Check power supply state
-    ret = verify_power_supplies();
+    // Step 2: Proper hardware reset (IMPROVED for ESP-IDF)
+    // proper_hardware_reset();
+    vTaskDelay(pdMS_TO_TICKS(200));  
+    
+    // Step 3: Force crystal startup
+    ret = force_crystal_startup();
     if (ret != ESP_OK) {
-        ESP_LOGW(TAG, "Power supply verification shows issues");
+        ESP_LOGE(TAG, "Crystal startup failed");
+        check_power_requirements();
+        return ret;
     }
     
-    // Step 4: Try proper power-on sequence
-    ret = proper_power_on_sequence();
+    // Step 4: Wait for PLL lock
+    ret = wait_for_pll_lock();
     if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "Power-on sequence failed");
-        
-        // Try the aggressive crystal startup as last resort
-        ESP_LOGI(TAG, "Attempting aggressive crystal startup...");
-        ret = force_crystal_startup();
-        if (ret != ESP_OK) {
-            ESP_LOGE(TAG, "All initialization methods failed");
-            return ret;
-        }
+        ESP_LOGE(TAG, "PLL lock failed");
+        return ret;
     }
     
-    // Step 5: Wait for PLL lock if not already locked
-    if (!diag.pll_locked) {
-        ret = wait_for_pll_lock();
-        if (ret != ESP_OK) {
-            ESP_LOGE(TAG, "PLL lock failed");
-            return ret;
-        }
-    }
-    
-    // Step 6: Load LDE microcode (required for proper operation)
-    uint8_t lde_bytes[2] = {0x01, 0x03};  // Load LDE algorithm  
+    // Step 5: Load LDE microcode (required for proper operation)
+    uint8_t lde_bytes[2] = {0x01, 0x03};  // Load LDE algorithm
     ret = write_register(REG_OTP_IF, lde_bytes, 2);
     vTaskDelay(pdMS_TO_TICKS(5));
     
-    // Step 7: Configure system
+    // Step 6: Configure system
     uint32_t sys_cfg = 0x00001200;  // Auto-reenabled RX, no PHR
     ret = write_reg32(REG_SYS_CFG, sys_cfg);
     if (ret != ESP_OK) {
@@ -600,8 +507,6 @@ static esp_err_t enhanced_dwm3000_init(void) {
     ESP_LOGI(TAG, "Enhanced initialization complete");
     return ESP_OK;
 }
-
-
 
 // ============================================================================
 // DEEP DIAGNOSTIC TESTS
@@ -924,6 +829,16 @@ static void print_comprehensive_analysis(void) {
         printf("   - Issue may be software/protocol related\n");
     }
     
+    printf("\n=== RESET PIN RECOMMENDATIONS ===\n");
+    printf("Based on ESP-IDF implementation:\n");
+    printf("1. RECOMMENDED: Leave DWM3000 reset pin unconnected (NC)\n");
+    printf("2. Use power-on reset by cycling 3.3V supply\n");
+    printf("3. If reset pin must be used:\n");
+    printf("   - Use GPIO%d with proper drive strength\n", RESET_PIN);
+    printf("   - Ensure push-pull configuration (not open-drain)\n");
+    printf("   - Verify 3.3V swing from 0V to 3.3V\n");
+    printf("   - Add 100nF capacitor near DWM3000 power pins\n");
+    
     printf("\n=== NEXT STEPS ===\n");
     if (!diag.device_verified) {
         printf("1. Double-check all SPI connections\n");
@@ -933,10 +848,12 @@ static void print_comprehensive_analysis(void) {
         printf("1. Try a different DWM3000 module\n");
         printf("2. Check module solder joints\n");
         printf("3. Add 100µF capacitor near power pins\n");
+        printf("4. DISCONNECT reset pin and use power cycling\n");
     } else if (diag.status_changes == 0) {
         printf("1. CHECK ANTENNA CONNECTION (most likely)\n");
         printf("2. Measure 3.3V supply with oscilloscope during TX\n");
         printf("3. Try different DWM3000 module\n");
+        printf("4. Verify reset pin handling\n");
     } else {
         printf("1. Review initialization sequence\n");
         printf("2. Check register configurations\n");
@@ -945,6 +862,44 @@ static void print_comprehensive_analysis(void) {
     
     printf("\n");
 }
+
+// ============================================================================
+// GPIO INITIALIZATION FOR ESP-IDF
+// ============================================================================
+
+static esp_err_t gpio_init_all(void) {
+    ESP_LOGI(TAG, "=== INITIALIZING GPIO PINS ===");
+
+    // Configure status LED
+    gpio_config_t led_config = {
+        .pin_bit_mask = (1ULL << STATUS_LED),
+        .mode = GPIO_MODE_OUTPUT,
+        .pull_up_en = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE
+    };
+    esp_err_t ret = gpio_config(&led_config);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to configure LED: %s", esp_err_to_name(ret));
+        return ret;
+    }
+    gpio_set_level(STATUS_LED, 0);
+
+    // Configure WAKEUP pin high
+    gpio_config_t wake_cfg = {
+        .pin_bit_mask = (1ULL << GPIO_NUM_16),
+        .mode = GPIO_MODE_OUTPUT,
+        .pull_up_en = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE
+    };
+    gpio_config(&wake_cfg);
+    gpio_set_level(GPIO_NUM_16, 1);
+
+    ESP_LOGI(TAG, "GPIO initialization completed");
+    return ESP_OK;
+}
+
 
 // ============================================================================
 // MAIN DIAGNOSTIC TASK
@@ -958,6 +913,11 @@ static void deep_diagnostic_task(void *parameters) {
                       "========================================\n"
                       "    DEEP HARDWARE DIAGNOSTIC\n"
                       "========================================");
+        
+        // Blink LED to show activity
+        gpio_set_level(STATUS_LED, 1);
+        vTaskDelay(pdMS_TO_TICKS(100));
+        gpio_set_level(STATUS_LED, 0);
         
         // Use the enhanced initialization sequence
         ESP_LOGI(TAG, "Running enhanced initialization...");
@@ -1016,6 +976,7 @@ void app_main(void) {
     printf("=======================================================\n");
     printf("    DWM3000 DEEP HARDWARE DIAGNOSTIC TOOL\n");
     printf("    Version: %s\n", DIAG_VERSION);
+    printf("    Framework: ESP-IDF with proper reset handling\n");
     printf("    Purpose: Crystal fix and TX timeout analysis\n");
     printf("=======================================================\n");
     
@@ -1027,6 +988,18 @@ void app_main(void) {
     }
     ESP_ERROR_CHECK(ret);
     
+    // Initialize GPIO
+    ret = gpio_init_all();
+
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "GPIO initialization failed - cannot continue");
+        return;
+    }
+    
+        gpio_reset_pin(GPIO_NUM_16);
+    gpio_set_direction(GPIO_NUM_16, GPIO_MODE_OUTPUT);
+    gpio_set_level(GPIO_NUM_16, 1);   // wake module
+
     // Initialize SPI
     ret = spi_init();
     if (ret != ESP_OK) {
@@ -1041,12 +1014,24 @@ void app_main(void) {
     ESP_LOGI(TAG, "  Device presence check");
     ESP_LOGI(TAG, "  Extended register monitoring");
     ESP_LOGI(TAG, "  Microsecond-precision timing");
+    ESP_LOGI(TAG, "  ESP-IDF proper reset implementation");
+    
+    ESP_LOGI(TAG, "Hardware Configuration:");
+    ESP_LOGI(TAG, "  SPI: CLK=GPIO%d, MISO=GPIO%d, MOSI=GPIO%d", 
+            SPI_CLK_PIN, SPI_MISO_PIN, SPI_MOSI_PIN);
+    ESP_LOGI(TAG, "  CS: GPIO%d", CS_PIN);
+#if RESET_USED
+    ESP_LOGI(TAG, "  RESET: GPIO%d (with proper drive strength)", RESET_PIN);
+#else
+    ESP_LOGI(TAG, "  RESET: not connected");
+#endif    ESP_LOGI(TAG, "  LED: GPIO%d", STATUS_LED);
     
     // Create deep diagnostic task
     xTaskCreatePinnedToCore(deep_diagnostic_task, "deep_diagnostic", 
                            12288, NULL, 5, NULL, 1);
     
-    ESP_LOGI(TAG, "Deep diagnostic tool started - Crystal Fix Edition");
+    ESP_LOGI(TAG, "Deep diagnostic tool started - ESP-IDF Crystal Fix Edition");
+    ESP_LOGI(TAG, "IMPORTANT: For best results, leave DWM3000 reset pin unconnected");
     
     // Main loop does nothing - diagnostic task handles everything
     while (1) {
